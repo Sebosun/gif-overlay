@@ -33,9 +33,16 @@ export const config = {
   gifLoopCount: 0,
   defaultFrameDelayCentisecs: 10,
 
+  // Media Download
+  mediaFetchTimeoutMs: ONE_SEC * 30,
+  maxMediaBytes: 50 * 1024 * 1024,
+  embedWaitTimeoutMs: ONE_SEC * 4,
+  embedPollIntervalMs: 500,
+
   // FFmpeg
   mp4ToGifFps: 10,
   mp4ToGifScaleWidth: 320,
+  mp4ToGifMaxSeconds: 15,
   ffmpegOptimizeScaleWidth: 300,
   ffmpegOptimizeFps: 10,
   ffmpegOptimizeLoopCount: 0,

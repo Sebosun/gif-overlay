@@ -1,5 +1,17 @@
-import { ComponentType, Embed, type Message } from "discord.js"
+import { setTimeout as sleep } from "timers/promises"
+import { ComponentType, EmbedType, StickerFormatType, type Attachment, type Embed, type Message } from "discord.js"
 import { config } from "@/config"
+
+const URL_PATTERN = /https?:\/\/[^\s<>]+/
+const MEDIA_EXTENSION = /\.(gif|png|jpe?g|webp|mp4|webm|mov)$/i
+
+function isMediaAttachment(attachment: Attachment): boolean {
+  if (attachment.contentType) {
+    return attachment.contentType.startsWith("image/") || attachment.contentType.startsWith("video/")
+  }
+
+  return MEDIA_EXTENSION.test(attachment.name)
+}
 
 /**
  * Gets the URL from the last media-gallery item in container components on a message.
@@ -9,15 +21,15 @@ import { config } from "@/config"
  */
 export function getUrlFromComponent(message: Message<boolean>): string {
   let url = ""
-  for (const [, actionRow] of message.components.entries()) {
+  for (const container of message.components) {
+    if (container.type !== ComponentType.Container) continue
 
-    if (actionRow.type === ComponentType.Container) {
-      for (const el of actionRow.components) {
-        if (el.type === ComponentType.MediaGallery) {
-          el.items.find(el => {
-            url = el.media.data.url
-          })
-        }
+    for (const el of container.components) {
+      if (el.type !== ComponentType.MediaGallery) continue
+
+      const last = el.items.at(-1)
+      if (last) {
+        url = last.media.data.url
       }
     }
   }
@@ -25,27 +37,83 @@ export function getUrlFromComponent(message: Message<boolean>): string {
   return url
 }
 
+function getUrlFromSingleEmbed(embed: Embed): string {
+  const image = embed.image?.proxyURL ?? embed.image?.url
+  const thumbnail = embed.thumbnail?.proxyURL ?? embed.thumbnail?.url
+
+  // GIF-picker (Tenor/Giphy) embeds are "gifv": the animation is only in the video,
+  // the thumbnail is a static frame. Video links (YouTube etc.) have no proxyURL.
+  if (embed.data.type === EmbedType.GIFV) {
+    return embed.video?.proxyURL ?? embed.video?.url ?? image ?? thumbnail ?? ""
+  }
+
+  if (embed.data.type === EmbedType.Video && embed.video?.proxyURL) {
+    return embed.video.proxyURL
+  }
+
+  // Direct image links put the media in the thumbnail; bot embeds use the image field.
+  return image ?? thumbnail ?? ""
+}
+
 /**
- * Gets the last available video or thumbnail proxy URL from a message's embeds.
+ * Gets a media URL from a message's embeds.
  *
- * Video URLs take precedence over thumbnails within the same embed. Later embeds
- * replace URLs found in earlier embeds.
+ * Later embeds replace URLs found in earlier embeds.
  *
- * @param embeds - Embeds to inspect for media proxy URLs.
- * @returns The last matching proxy URL, or an empty string when none exists.
+ * @param embeds - Embeds to inspect.
+ * @returns The last embed media URL, or an empty string when none exists.
  */
 export function getUrlFromEmbed(embeds: Embed[]): string {
   let url = ""
 
-  for (const el of embeds) {
-    if (el.video && el.video.proxyURL) {
-      url = el.video.proxyURL
-    } else if (el.thumbnail?.proxyURL) {
-      url = el.thumbnail.proxyURL
-    }
+  for (const embed of embeds) {
+    url = getUrlFromSingleEmbed(embed) || url
   }
 
   return url
+}
+
+function getUrlFromSticker(message: Message<boolean>): string {
+  const sticker = message.stickers.find(s => s.format !== StickerFormatType.Lottie)
+  return sticker?.url ?? ""
+}
+
+/**
+ * Finds media on a single message: attachments, media-gallery components, embeds, then stickers.
+ */
+export function getMediaUrlFromMessage(message: Message<boolean>): string {
+  const attachment = message.attachments.find(isMediaAttachment)
+  if (attachment) {
+    return attachment.url
+  }
+
+  return getUrlFromComponent(message) || getUrlFromEmbed(message.embeds) || getUrlFromSticker(message)
+}
+
+/**
+ * Discord adds link embeds asynchronously, so a message that was just sent with a link
+ * usually has no embeds yet. Refetch it for a short while until the embed shows up.
+ */
+async function waitForEmbeds(message: Message<boolean>): Promise<Message<boolean>> {
+  if (message.embeds.length > 0 || !URL_PATTERN.test(message.content)) {
+    return message
+  }
+
+  let current = message
+  const deadline = Date.now() + config.embedWaitTimeoutMs
+  while (Date.now() < deadline) {
+    await sleep(config.embedPollIntervalMs)
+    try {
+      current = await current.fetch(true)
+    } catch {
+      return current
+    }
+    if (current.embeds.length > 0) {
+      return current
+    }
+  }
+
+  return current
 }
 
 /**
@@ -61,13 +129,7 @@ async function getUrlFromReference(message: Message<boolean>): Promise<string> {
 
   try {
     const repliedToMessage = await message.fetchReference()
-    const attachmentUrl = repliedToMessage.attachments.first()?.proxyURL
-    const componentUrl = repliedToMessage.components.length > 0
-      ? getUrlFromComponent(repliedToMessage)
-      : ""
-    const embedUrl = getUrlFromEmbed(repliedToMessage.embeds)
-
-    return attachmentUrl || componentUrl || embedUrl
+    return getMediaUrlFromMessage(repliedToMessage)
   } catch {
     // The referenced message may have been deleted or be inaccessible.
     return ""
@@ -75,44 +137,40 @@ async function getUrlFromReference(message: Message<boolean>): Promise<string> {
 }
 
 /**
- * Resolves media from a message or its recent channel history.
+ * Resolves media for a command message.
  *
- * The message's first attachment is preferred. If absent, the replied-to message is
- * inspected before recent channel messages are searched. Each fallback checks for an
- * attachment, a container media-gallery URL, or an embed media URL, in that order.
+ * Order: the message's own media (waiting briefly for link embeds), a raw link in its
+ * text, the replied-to message, then recent channel history.
  *
- * @param message - Message that supplies the direct attachment and channel context.
+ * @param message - Message that supplies the direct media and channel context.
  * @returns A media URL, or an empty string when no matching media is found.
  */
 export async function getAttachementUrl(message: Message<boolean>): Promise<string> {
-  let url = message.attachments.at(0)?.url ?? ""
-  if (!url) {
-    url = await getUrlFromReference(message)
+  const ownUrl = getMediaUrlFromMessage(await waitForEmbeds(message))
+  if (ownUrl) {
+    return ownUrl
+  }
 
+  // Embeds can be missing entirely (embeds disabled, slow unfurl), so fall back to the raw link.
+  const linkedUrl = URL_PATTERN.exec(message.content)?.[0]
+  if (linkedUrl) {
+    return linkedUrl
+  }
+
+  const referenceUrl = await getUrlFromReference(message)
+  if (referenceUrl) {
+    return referenceUrl
+  }
+
+  const fetched = await message.channel.messages.fetch({ limit: config.messageSearchLimit })
+  for (const [, channelMsg] of fetched) {
+    if (channelMsg.id === message.id) continue
+
+    const url = getMediaUrlFromMessage(channelMsg)
     if (url) {
       return url
     }
-
-    const options = { limit: config.messageSearchLimit };
-    const fetched = await message.channel.messages.fetch(options);
-    for (const [, channelMsg] of fetched) {
-      const attach = channelMsg.attachments.first()?.proxyURL
-      const embedUrl = getUrlFromEmbed(channelMsg.embeds)
-      if (attach) {
-        url = attach
-        break;
-      } else if (channelMsg.components.length > 0) {
-        const resultUrl = getUrlFromComponent(channelMsg)
-        if (resultUrl !== "") {
-          url = resultUrl
-          break
-        }
-      } else if (embedUrl) {
-        url = embedUrl
-        break
-      }
-    }
   }
 
-  return url
+  return ""
 }
