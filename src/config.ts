@@ -66,6 +66,13 @@ export const config = {
 
   // Boomerify
   boomerifyEffectChanceMax: 3,
+  boomerOverlayCount: 4,
+  boomerMaxPixels: 600 * 600, // base (static or animated) is downscaled to fit this area
+  boomerMaxFps: 20,
+  boomerMaxDurationMs: ONE_SEC * 10,
+  boomerRenderTimeoutMs: ONE_SEC * 60,
+  boomerMaxOutputBytes: 10 * 1024 * 1024, // Discord's upload limit for regular users
+  boomerDither: 'bayer:bayer_scale=3', // ffmpeg paletteuse dither
 
   // Markov Chain
   markovDefaultNgrams: 2,
